@@ -177,6 +177,7 @@ det_verify <- function(
   dttm_pluck_freq    = NULL,
   dttm_pluck_offset  = NULL,
   show_progress      = TRUE,
+  sws_nx             = NULL,
   new_det_score      = NULL,
   new_det_cont_score = NULL,
   new_det_score_opts = list(),
@@ -212,6 +213,7 @@ det_verify.harp_ens_point_df <- function(
   dttm_pluck_freq    = NULL,
   dttm_pluck_offset  = NULL,
   show_progress      = TRUE,
+  sws_nx             = NULL,
   new_det_score      = NULL,
   new_det_cont_score = NULL,
   new_det_score_opts = list(),
@@ -255,7 +257,7 @@ det_verify.harp_ens_point_df <- function(
           comparator, include_low, include_high,
           groupings, map_groupings, map_thresholds = FALSE, circle, summary,
           hexbin, num_bins, dttm_pluck_freq, dttm_pluck_offset,
-          show_progress, new_det_score, new_det_cont_score, new_det_score_opts,
+          show_progress, sws_nx, new_det_score, new_det_cont_score, new_det_score_opts,
           fcst_model, ...
         )
       }
@@ -285,6 +287,7 @@ det_verify.harp_det_point_df <- function(
   dttm_pluck_freq    = NULL,
   dttm_pluck_offset  = NULL,
   show_progress      = TRUE,
+  sws_nx             = NULL,
   new_det_score      = NULL,
   new_det_cont_score = NULL,
   new_det_score_opts = list(),
@@ -414,6 +417,15 @@ det_verify.harp_det_point_df <- function(
       dttm_pluck_offset = dttm_pluck_offset, score_opts = list(num_bins = 30)
     )
   }
+  
+  if (!is.null(sws_nx)) {
+    score_map_groupings <- get_score_map_groupings(sws_nx, map_groupings)
+    det_summary_scores[["sws"]] <- compute_score(
+      groupings, score_map_groupings, .fcst, fcst_col, chr_param, fcst_model,
+      "sws", show_progress, dttm_pluck_freq = dttm_pluck_freq,
+      dttm_pluck_offset = dttm_pluck_offset, score_opts = list(sws_nx = sws_nx, grps = groupings)
+    )
+  }
 
   for (new_score in new_det_score) {
     do_score <- TRUE
@@ -525,6 +537,7 @@ det_verify.harp_list <- function(
   dttm_pluck_freq    = NULL,
   dttm_pluck_offset  = NULL,
   show_progress      = TRUE,
+  sws_nx             = NULL,
   new_det_score      = NULL,
   new_det_cont_score = NULL,
   new_det_score_opts = list(),
@@ -556,6 +569,7 @@ det_verify.harp_list <- function(
         dttm_pluck_freq    = dttm_pluck_freq,
         dttm_pluck_offset  = dttm_pluck_offset,
         show_progress      = show_progress,
+        sws_nx             = sws_nx,
         new_det_score      = new_det_score,
         new_det_cont_score = new_det_cont_score,
         new_det_score_opts = new_det_score_opts,
@@ -953,6 +967,85 @@ hexbin_df <- function(
 }
 
 
+# SWS
+prep_det_sws <- function(.fcst, fcst_col, obs_col, opts, ...) {
+  
+  qwe <- purrr::map_dfr(opts$grps, function(grp) {
+    
+    qwe_max <- .fcst %>%
+      dplyr::group_by(
+        dplyr::across(dplyr::all_of(grp))
+      ) %>%
+      dplyr::slice_max(
+        order_by = .data[[obs_col]],
+        n = opts$sws_nx,
+        with_ties = FALSE
+      ) %>%
+      dplyr::ungroup()
+    
+    qwe_min <- .fcst %>%
+      dplyr::group_by(
+        dplyr::across(dplyr::all_of(grp))
+      ) %>%
+      dplyr::slice_min(
+        order_by = .data[[obs_col]],
+        n = opts$sws_nx,
+        with_ties = FALSE
+      ) %>%
+      dplyr::ungroup()
+    
+    dplyr::bind_rows(qwe_max, qwe_min) %>%
+      dplyr::distinct()
+    
+  })
+  
+  # Compute binary probs based on parameter
+  if (obs_col == "T2m") {
+    qwe <- qwe %>%
+      dplyr::mutate(swsh = (abs(.data[[fcst_col]] - .data[[obs_col]]) <= 1.5))
+  } else if (obs_col == "S10m") {
+    qwe <- qwe %>%
+      dplyr::mutate(swsh = dplyr::case_when(
+        .data[[obs_col]] <= 10 ~ (abs(.data[[fcst_col]] - .data[[obs_col]]) < 2),
+        .data[[obs_col]] > 10 ~ (abs(.data[[fcst_col]] - .data[[obs_col]]) < 2 + 0.13*(.data[[obs_col]] - 10)),
+        .default = NA
+      ))
+  } else if (obs_col == "AccPcp12h"){
+    qwe <- qwe %>%
+      dplyr::mutate(swsh = dplyr::case_when(
+        ((.data[[obs_col]] <= 0.1) & (.data[[fcst_col]] <= 0.2)) ~ 1,
+        ((.data[[obs_col]] <= 0.1) & (.data[[fcst_col]] > 0.2) & (.data[[fcst_col]] <= 0.5)) ~ 1 - (2.5*.data[[fcst_col]] - 0.25),
+        ((.data[[obs_col]] <= 0.1) & (.data[[fcst_col]] > 0.5)) ~ 0,
+        ((.data[[obs_col]] > 0.1) & (.data[[fcst_col]] <= (1/3)*.data[[obs_col]])) ~ 0,
+        ((.data[[obs_col]] > 0.1) & (.data[[fcst_col]] > (1/3)*.data[[obs_col]]) & (.data[[fcst_col]] <= (2/3)*.data[[obs_col]])) ~ 3*(.data[[fcst_col]]/.data[[obs_col]]) - 1,
+        ((.data[[obs_col]] > 0.1) & (.data[[fcst_col]] > (2/3)*.data[[obs_col]]) & (.data[[fcst_col]] <= (4/3)*.data[[obs_col]])) ~ 1,
+        ((.data[[obs_col]] > 0.1) & (.data[[fcst_col]] > (4/3)*.data[[obs_col]]) & (.data[[fcst_col]] <= (5)*.data[[obs_col]])) ~ (15/11) - (3/11)*(.data[[fcst_col]]/.data[[obs_col]]),
+        ((.data[[obs_col]] > 0.1) & (.data[[fcst_col]] > 5*.data[[obs_col]])) ~ 0,
+        .default = NA_real_
+      ))
+  } else {
+    stop(
+      paste0("SWS is not available for parameter ",obs_col),
+      call. = FALSE
+    )
+  }
+  
+  if (anyNA(qwe$swsh)){
+    stop("An issue occurred in the SWS computation", call. = FALSE)
+  }
+  
+  qwe
+
+}
+
+compute_det_sws <- function(grouped_fcst, show_prog, pb_env, ...) {
+  dplyr::summarise(
+    grouped_fcst,
+    num_cases    = dplyr::n(),
+    sws          = (1 + sum(!!rlang::sym("swsh")))/(1 + dplyr::n()),
+    .groups = "drop"
+  )
+}
 
 # Threshold scores
 prep_det_thresh_data <- function(
